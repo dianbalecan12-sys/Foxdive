@@ -219,7 +219,6 @@ class AgentService : AccessibilityService() {
         return found.take(80)
     }
 
-    // A clickable row often has its label on a child.
     private fun label(n: AccessibilityNodeInfo): String {
         if (n.isPassword) return "password field"
         val own = (n.text ?: n.contentDescription)?.toString()
@@ -234,4 +233,148 @@ class AgentService : AccessibilityService() {
             .put("messages", JSONArray()
                 .put(JSONObject().put("role", "system").put("content", PROMPT + "\nWrite say, done and confirm text in " + L.names[L.lang(this)]))
                 .put(JSONObject().put("role", "user").put("content", user)))
-        val c = URL("https://openrouter.ai/api/v1/chat/completions").openConnection() as HttpURL
+        val c = URL("https://openrouter.ai/api/v1/chat/completions").openConnection() as HttpURLConnection
+        c.connectTimeout = 7000; c.readTimeout = 15000; c.doOutput = true
+        c.setRequestProperty("Authorization", "Bearer $key")
+        c.setRequestProperty("Content-Type", "application/json")
+        c.outputStream.use { it.write(body.toString().toByteArray()) }
+        check(c.responseCode == 200) { "HTTP ${c.responseCode}" }
+        return JSONObject(c.inputStream.bufferedReader().readText())
+            .getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+    }
+
+    private fun tryInstantCommand(goal: String): String? {
+        val q = goal.lowercase().trim()
+        return when (q) {
+            "stop listening", "stop foxdive", "never mind", "cancel" -> {
+                main.post { stop("Foxdive") }
+                "__STOP__"
+            }
+            "home", "go home" -> {
+                onMain { act("home", "", null) }
+                "Done."
+            }
+            "back", "go back" -> {
+                onMain { act("back", "", null) }
+                "Done."
+            }
+            "scroll down", "swipe down" -> {
+                onMain { act("swipe", "down", null) }
+                "Done."
+            }
+            "scroll up", "swipe up" -> {
+                onMain { act("swipe", "up", null) }
+                "Done."
+            }
+            else -> null
+        }
+    }
+
+    private fun start(goal: String) {
+        val id = ++run
+        val key = getSharedPreferences("stardive", MODE_PRIVATE).getString("key", "")!!
+        thread {
+            val instant = tryInstantCommand(goal)
+            if (instant == "__STOP__") return@thread
+            if (instant != null) {
+                speakAndContinue(id, instant)
+                return@thread
+            }
+
+            var end = L.t(this, L.STOPPED)
+            try {
+                val history = mutableListOf<String>()
+                steps@ for (step in 1..15) {
+                    if (id != run) return@thread
+                    status(id, goal)
+                    val nodes = onMain { screen() }
+                    val list = onMain {
+                        nodes.mapIndexed { i, n ->
+                            "${i + 1} ${n.className?.toString()?.substringAfterLast('.')} \"${label(n).take(50)}\""
+                        }.joinToString("\n")
+                    }
+                    val reply = ask(key, "Instruction: $goal\nSteps taken: $history\nElements:\n$list")
+                    var approved = false
+                    for (line in reply.lines().map { it.trim() }.filter { it.isNotEmpty() }) {
+                        if (id != run) return@thread
+                        val verb = line.substringBefore(' ')
+                        val arg = line.substringAfter(' ', "").trim().removeSurrounding("\"")
+                        if (verb == "done" || verb == "say") { end = arg; break@steps }
+                        val node = if (verb == "tap") arg.toIntOrNull()?.let { nodes.getOrNull(it - 1) } else null
+                        val risk = when {
+                            verb == "confirm" -> arg
+                            node != null -> onMain { label(node) }.takeIf { RISKY.containsMatchIn(it) }
+                            verb == "enter" -> "Enter"
+                            else -> null
+                        }
+                        if (risk != null && !approved) {
+                            for (s in 3 downTo 1) {
+                                status(id, "$risk ($s) " + L.t(this, L.CANCEL)); Thread.sleep(1000)
+                                if (id != run) return@thread
+                            }
+                            approved = true
+                        }
+                        if (verb == "confirm") continue
+                        val ok = onMain { id == run && act(verb, arg, node) }
+                        history += "$line -> ${if (ok) "ok" else "failed"}"
+                        if (verb != "tap" && verb != "type") approved = false
+                        Thread.sleep(
+                            when (verb) {
+                                "wait" -> (arg.toLongOrNull() ?: 1).coerceIn(1, 10) * 1000
+                                "open" -> 700
+                                else -> 300
+                            }
+                        )
+                        if (!ok || verb in listOf("open", "home", "back", "swipe", "enter", "tap")) break
+                    }
+                }
+            } catch (e: Exception) {
+                end = if (e.message == "HTTP 401") L.t(this, L.BADKEY) else e.message ?: e.javaClass.simpleName
+            }
+            speakAndContinue(id, end)
+        }
+    }
+
+    private fun act(verb: String, arg: String, node: AccessibilityNodeInfo?): Boolean {
+        val field = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        return when (verb) {
+            "tap" -> node != null && node.refresh() && node.let {
+                val r = Rect().also(node::getBoundsInScreen)
+                node.performAction(AccessibilityNodeInfo.ACTION_CLICK) ||
+                    gesture(r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), 60)
+            }
+            "type" -> field?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, arg) }) == true
+            "enter" -> field?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) == true
+            "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
+            "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
+            "swipe" -> {
+                val m = resources.displayMetrics
+                val x = m.widthPixels / 2f; val y = m.heightPixels / 2f
+                val dx = when (arg) { "left" -> -x * .7f; "right" -> x * .7f; else -> 0f }
+                val dy = when (arg) { "up" -> -y * .5f; "down" -> y * .5f; else -> 0f }
+                gesture(x - dx / 2, y - dy / 2, x + dx / 2, y + dy / 2, 300)
+            }
+            "open" -> {
+                val apps = packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                val app = apps.firstOrNull { it.loadLabel(packageManager).toString().equals(arg, true) }
+                    ?: apps.firstOrNull { it.loadLabel(packageManager).toString().contains(arg, true) }
+                val intent = app?.let { packageManager.getLaunchIntentForPackage(it.activityInfo.packageName) }
+                if (intent != null) startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                intent != null
+            }
+            "wait" -> true
+            else -> false
+        }
+    }
+
+    private fun gesture(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long): Boolean {
+        val path = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
+        return dispatchGesture(GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, ms)).build(), null, null)
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onDestroy() { continuous = false; run++; recognizer?.destroy(); tts?.shutdown(); super.onDestroy() }
+    override fun onInterrupt() = stop("Foxdive")
+}
