@@ -7,6 +7,9 @@ import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -27,6 +30,15 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
+import kotlin.math.sqrt
+
+private val MODELS = listOf(
+    "deepseek/deepseek-v4.1-flash-1214",
+    "z-ai/glm-5.3-flash",
+    "nvidia/nemotron-3.5-lightning:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "liquid/lfm-3-1.7b:free"
+)
 
 private val PROMPT = """
 You are Foxdive, a fast Android phone-control agent.
@@ -65,8 +77,25 @@ class AgentService : AccessibilityService() {
     private var partialSubmit: Runnable? = null
     @Volatile private var run = 0   // bumping this cancels the current task
     @Volatile private var continuous = false
+    @Volatile private var bargeActive = false
+    private var bargeThread: Thread? = null
     private var busy = false
         set(value) { field = value; fox.running = value }
+
+    private fun currentModel(): String {
+        val idx = getSharedPreferences("stardive", MODE_PRIVATE).getInt("model_idx", 0)
+            .coerceIn(0, MODELS.lastIndex)
+        return MODELS[idx]
+    }
+
+    private fun cycleModel() {
+        val prefs = getSharedPreferences("stardive", MODE_PRIVATE)
+        val next = (prefs.getInt("model_idx", 0) + 1) % MODELS.size
+        prefs.edit().putInt("model_idx", next).apply()
+        val shortName = MODELS[next].substringAfter('/')
+        button.text = "Model: $shortName".take(60)
+        main.postDelayed({ if (!busy && !continuous) button.text = "Foxdive" }, 1800)
+    }
 
     override fun onServiceConnected() {
         val dp = resources.displayMetrics.density
@@ -88,19 +117,29 @@ class AgentService : AccessibilityService() {
                     listen()
                 }
             }
+            setOnLongClickListener {
+                cycleModel()
+                true
+            }
         }
         tts = TextToSpeech(this) {}.apply {
             setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {}
                 override fun onDone(utteranceId: String?) {
-                    if (utteranceId == "fox") main.post {
-                        if (continuous && !busy) listen()
+                    if (utteranceId == "fox") {
+                        stopBargeIn()
+                        main.post {
+                            if (continuous && !busy) listen()
+                        }
                     }
                 }
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
-                    if (utteranceId == "fox") main.post {
-                        if (continuous && !busy) listen()
+                    if (utteranceId == "fox") {
+                        stopBargeIn()
+                        main.post {
+                            if (continuous && !busy) listen()
+                        }
                     }
                 }
             })
@@ -125,6 +164,76 @@ class AgentService : AccessibilityService() {
         windows.addView(pill, params)
     }
 
+    private fun startBargeInWatcher(token: Int) {
+        stopBargeIn()
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != 0) return
+        bargeActive = true
+        bargeThread = thread {
+            var recorder: AudioRecord? = null
+            try {
+                val sampleRate = 16000
+                val minBuf = AudioRecord.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                if (minBuf <= 0) return@thread
+                val bufSize = minBuf.coerceAtLeast(3200)
+                recorder = AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufSize
+                )
+                if (recorder.state != AudioRecord.STATE_INITIALIZED) return@thread
+                recorder.startRecording()
+                val buf = ShortArray(bufSize / 2)
+                var loudHits = 0
+                // Small grace period so the speaker start pop doesn't self-interrupt.
+                Thread.sleep(350)
+                while (bargeActive && continuous && token == run) {
+                    val read = recorder.read(buf, 0, buf.size)
+                    if (read > 0) {
+                        var sum = 0.0
+                        for (i in 0 until read) {
+                            val s = buf[i].toDouble()
+                            sum += s * s
+                        }
+                        val rms = sqrt(sum / read)
+                        if (rms > 4800.0) {
+                            loudHits++
+                            if (loudHits >= 2) {
+                                bargeActive = false
+                                main.post {
+                                    if (continuous && token == run) {
+                                        tts?.stop()
+                                        main.postDelayed({
+                                            if (continuous && token == run) listen()
+                                        }, 120)
+                                    }
+                                }
+                                break
+                            }
+                        } else {
+                            loudHits = 0
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Ignore if device blocks parallel mic capture during TTS.
+            } finally {
+                try { recorder?.stop() } catch (_: Exception) {}
+                try { recorder?.release() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun stopBargeIn() {
+        bargeActive = false
+        bargeThread = null
+    }
+
     private fun clearPartialTimer() {
         partialSubmit?.let { main.removeCallbacks(it) }
         partialSubmit = null
@@ -134,6 +243,7 @@ class AgentService : AccessibilityService() {
         continuous = false
         run++
         busy = false
+        stopBargeIn()
         clearPartialTimer()
         tts?.stop()
         recognizer?.cancel()
@@ -151,7 +261,9 @@ class AgentService : AccessibilityService() {
                 tts?.setLanguage(java.util.Locale.forLanguageTag(L.speech(this)))
                 tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "fox")
             } else TextToSpeech.ERROR
-            if (result != TextToSpeech.SUCCESS && continuous && id == run) {
+            if (result == TextToSpeech.SUCCESS) {
+                if (continuous && id == run) startBargeInWatcher(id)
+            } else if (continuous && id == run) {
                 main.postDelayed({ if (continuous && !busy && id == run) listen() }, 350)
             }
         }
@@ -163,6 +275,7 @@ class AgentService : AccessibilityService() {
             startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             return
         }
+        stopBargeIn()
         clearPartialTimer()
         tts?.stop()
         busy = true
@@ -259,7 +372,7 @@ class AgentService : AccessibilityService() {
 
     private fun ask(key: String, user: String): String {
         val body = JSONObject()
-            .put("model", "deepseek/deepseek-v4.1-flash-1214")
+            .put("model", currentModel())
             .put("max_tokens", 250)
             .put("temperature", 0)
             .put("messages", JSONArray()
@@ -431,6 +544,6 @@ class AgentService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
-    override fun onDestroy() { continuous = false; run++; clearPartialTimer(); recognizer?.destroy(); tts?.shutdown(); super.onDestroy() }
+    override fun onDestroy() { continuous = false; run++; stopBargeIn(); clearPartialTimer(); recognizer?.destroy(); tts?.shutdown(); super.onDestroy() }
     override fun onInterrupt() = stop("Foxdive")
 }
