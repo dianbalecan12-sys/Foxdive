@@ -194,15 +194,16 @@ class AgentService : AccessibilityService() {
                 )
                 if (minBuf <= 0) return@thread
                 val bufSize = minBuf.coerceAtLeast(2048)
-                recorder = AudioRecord(
+                val rec = AudioRecord(
                     MediaRecorder.AudioSource.MIC,
                     sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
                     bufSize
                 )
-                if (recorder.state != AudioRecord.STATE_INITIALIZED) return@thread
-                recorder.startRecording()
+                recorder = rec
+                if (rec.state != AudioRecord.STATE_INITIALIZED) return@thread
+                rec.startRecording()
 
                 val buf = ShortArray(bufSize / 2)
                 var baselineSum = 0.0
@@ -210,7 +211,7 @@ class AgentService : AccessibilityService() {
                 val calibrateEnd = System.currentTimeMillis() + 300L
 
                 while (bargeActive && continuous && token == run && System.currentTimeMillis() < calibrateEnd) {
-                    val read = recorder.read(buf, 0, buf.size)
+                    val read = rec.read(buf, 0, buf.size)
                     if (read > 0) {
                         baselineSum += calcRms(buf, read)
                         baselineCount++
@@ -221,7 +222,7 @@ class AgentService : AccessibilityService() {
                 var loudHits = 0
 
                 while (bargeActive && continuous && token == run) {
-                    val read = recorder.read(buf, 0, buf.size)
+                    val read = rec.read(buf, 0, buf.size)
                     if (read > 0) {
                         val rms = calcRms(buf, read)
                         if (rms > threshold) {
@@ -229,8 +230,8 @@ class AgentService : AccessibilityService() {
                             if (loudHits >= 2) {
                                 bargeTriggered = true
                                 bargeActive = false
-                                try { recorder.stop() } catch (_: Exception) {}
-                                try { recorder.release() } catch (_: Exception) {}
+                                try { rec.stop() } catch (_: Exception) {}
+                                try { rec.release() } catch (_: Exception) {}
                                 recorder = null
                                 main.post {
                                     if (continuous && token == run) {
